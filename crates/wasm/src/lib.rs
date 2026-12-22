@@ -18,6 +18,7 @@ struct JsInfo {
     channels: u16,
     duration_sec: Option<f64>,
     external: bool,
+    codec_private: Option<Vec<u8>>,
 }
 
 impl From<core::Info> for JsInfo {
@@ -29,6 +30,7 @@ impl From<core::Info> for JsInfo {
             channels: i.channels,
             duration_sec: i.duration_sec,
             external: i.external,
+            codec_private: i.codec_private,
         }
     }
 }
@@ -100,6 +102,12 @@ impl Source {
     #[wasm_bindgen(js_name = nextPcm)]
     pub fn next_pcm(&mut self) -> Result<Option<Vec<f32>>, JsError> {
         self.0.next_pcm().map_err(js_error)
+    }
+
+    /// The next packet of an external codec, or `undefined` at the end.
+    #[wasm_bindgen(js_name = nextPacket)]
+    pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, JsError> {
+        self.0.next_packet().map_err(js_error)
     }
 
     pub fn damaged(&self) -> bool {

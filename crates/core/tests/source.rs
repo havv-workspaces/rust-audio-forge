@@ -1,6 +1,6 @@
 mod fixtures;
 
-use audio_forge_core::{AudioError, Source};
+use audio_forge_core::{AudioError, OggOpus, Source};
 use fixtures::{aac_mp4, flac, mp3_bad, mp3_frame, wav, wav_header};
 use std::io::Cursor;
 use symphonia::core::io::MediaSource;
@@ -75,9 +75,12 @@ fn nothing_but_bad_packets_is_corrupt() {
 
 #[test]
 fn he_aac_is_left_to_the_browser() {
-    // AudioSpecificConfig with object type 5 (SBR)
+    // AudioSpecificConfig with object type 5 (SBR); the fixture holds no samples
     let file = aac_mp4([0x2b, 0x92], 44_100);
-    assert_eq!(open(file).err(), Some(AudioError::Unsupported));
+    let info = audio_forge_core::probe(Box::new(Cursor::new(file.clone()))).unwrap();
+    assert!(info.external);
+    assert_eq!(info.codec_private, Some(vec![0x2b, 0x92]));
+    assert_eq!(open(file).err(), Some(AudioError::NoAudio));
 }
 
 #[test]
@@ -145,4 +148,45 @@ fn a_failed_read_is_not_taken_for_the_end() {
         }
     };
     assert_eq!(end, Err(AudioError::Corrupt));
+}
+
+/// An Ogg Opus file of `packets` 20 ms packets holding `audio` samples; the bytes are not real Opus.
+fn opus(packets: u8, audio: u64) -> Vec<u8> {
+    let mut m = OggOpus::new(2, 312, 48_000);
+    let mut out = Vec::new();
+    for n in 0..packets {
+        // 0xfc: CELT 20 ms stereo, one frame
+        out.extend(m.push(&[0xfc, n, n], 960).unwrap());
+    }
+    out.extend(m.finish(audio).unwrap());
+    out
+}
+
+#[test]
+fn a_browser_codec_hands_out_its_packets_and_setup_data() {
+    let mut s = open(opus(60, 57_000)).unwrap();
+    assert!(s.info().external);
+    let setup = s.info().codec_private.clone().unwrap();
+    assert!(setup.starts_with(b"OpusHead"));
+    assert_eq!(s.next_pcm().err(), Some(AudioError::Unsupported));
+    let mut packets = Vec::new();
+    while let Some(p) = s.next_packet().unwrap() {
+        packets.push(p);
+    }
+    let expected: Vec<Vec<u8>> = (0..60).map(|n| vec![0xfc, n, n]).collect();
+    assert_eq!(packets, expected);
+}
+
+#[test]
+fn an_opus_file_reports_the_length_without_pre_skip_and_padding() {
+    let s = open(opus(60, 57_000)).unwrap();
+    let length = s.info().duration_sec.unwrap();
+    assert!((length - 57_000.0 / 48_000.0).abs() < 1e-4, "{length}");
+}
+
+#[test]
+fn a_decodable_file_has_no_packets_to_hand_out() {
+    let mut s = open(wav(8000, 1, 0.1)).unwrap();
+    assert_eq!(s.next_packet().err(), Some(AudioError::Unsupported));
+    assert_eq!(s.info().codec_private, None);
 }

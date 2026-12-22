@@ -23,6 +23,8 @@ pub struct Info {
     pub duration_sec: Option<f64>,
     /// A codec symphonia cannot decode (Opus, HE-AAC): the browser decodes it.
     pub external: bool,
+    /// The setup data of an external codec: an OpusHead, or an AudioSpecificConfig.
+    pub codec_private: Option<Vec<u8>>,
 }
 
 /// The container named by the magic bytes, or `None` for anything else.
@@ -113,6 +115,7 @@ pub(crate) fn info(container: &str, p: &CodecParameters) -> Info {
         .or_else(|| channels_from_extra_data(p))
         .and_then(|c| u16::try_from(c).ok())
         .unwrap_or(0);
+    let external = p.codec == codecs::CODEC_TYPE_OPUS || is_he_aac(p);
     let duration_sec = p
         .n_frames
         .filter(|&n| sample_rate > 0 && is_real_length(container, p, channels, n))
@@ -129,18 +132,26 @@ pub(crate) fn info(container: &str, p: &CodecParameters) -> Info {
         sample_rate,
         channels,
         duration_sec,
-        external: p.codec == codecs::CODEC_TYPE_OPUS || is_he_aac(p),
+        external,
+        codec_private: p
+            .extra_data
+            .as_ref()
+            .filter(|_| external)
+            .map(|d| d.to_vec()),
     }
 }
 
 /// The audio of one file, pulled in chunks.
 pub struct Source {
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn Decoder>,
+    /// `None` for an external codec, whose packets are handed out instead.
+    decoder: Option<Box<dyn Decoder>>,
     track_id: u32,
     info: Info,
     /// The chunk decoded by `open`, not yet handed out.
     first: Option<Vec<f32>>,
+    /// The same for the packet of an external codec.
+    first_packet: Option<Vec<u8>>,
     frames: u64,
     damaged: bool,
 }
@@ -153,23 +164,30 @@ impl Source {
             track,
             info,
         } = probe::open(src)?;
-        if info.external {
-            return Err(AudioError::Unsupported);
-        }
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(|_| AudioError::Unsupported)?;
+        let decoder = match info.external {
+            true => None,
+            false => Some(
+                symphonia::default::get_codecs()
+                    .make(&track.codec_params, &DecoderOptions::default())
+                    .map_err(|_| AudioError::Unsupported)?,
+            ),
+        };
         let mut source = Self {
             format,
             decoder,
             track_id: track.id,
             info,
             first: None,
+            first_packet: None,
             frames: 0,
             damaged: false,
         };
-        source.first = source.decode()?;
-        if source.first.is_none() {
+        if source.decoder.is_some() {
+            source.first = source.decode()?;
+        } else {
+            source.first_packet = source.read_packet()?;
+        }
+        if source.first.is_none() && source.first_packet.is_none() {
             return Err(AudioError::NoAudio);
         }
         Ok(source)
@@ -192,12 +210,38 @@ impl Source {
         }
     }
 
+    /// The next packet of an external codec, or `None` at the end of the file.
+    pub fn next_packet(&mut self) -> Result<Option<Vec<u8>>, AudioError> {
+        if self.decoder.is_some() {
+            return Err(AudioError::Unsupported);
+        }
+        match self.first_packet.take() {
+            Some(p) => Ok(Some(p)),
+            None => self.read_packet(),
+        }
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Vec<u8>>, AudioError> {
+        loop {
+            match self.format.next_packet() {
+                Ok(p) if p.track_id() != self.track_id => {}
+                Ok(p) => return Ok(Some(p.data.into_vec())),
+                Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
+                Err(Error::ResetRequired) => return Err(AudioError::Unsupported),
+                Err(_) => return Err(AudioError::Corrupt),
+            }
+        }
+    }
+
     fn decode(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Err(AudioError::Unsupported);
+        };
         let (mut bad, mut changed) = (0u32, 0u32);
         loop {
             let decoded = match self.format.next_packet() {
                 Ok(packet) if packet.track_id() != self.track_id => continue,
-                Ok(packet) => self.decoder.decode(&packet),
+                Ok(packet) => decoder.decode(&packet),
                 // the end, or a file cut short: keep what there is
                 Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                     return if self.frames == 0 && bad > 0 {

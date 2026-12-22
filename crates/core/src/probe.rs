@@ -23,6 +23,10 @@ pub fn probe(src: Box<dyn MediaSource>) -> Result<Info, AudioError> {
 pub(crate) fn open(mut src: Box<dyn MediaSource>) -> Result<Opened, AudioError> {
     let container = container(src.as_mut())?;
     let fragmented = matches!(container, "mp4" | "m4a") && is_fragmented(src.as_mut())?;
+    let last_granule = match container {
+        "ogg" => last_granule(src.as_mut())?,
+        _ => None,
+    };
 
     let stream = MediaSourceStream::new(src, Default::default());
     let format = symphonia::default::get_probe()
@@ -47,6 +51,10 @@ pub(crate) fn open(mut src: Box<dyn MediaSource>) -> Result<Opened, AudioError> 
     if fragmented {
         // the header holds only what was known when recording started; decoding counts the rest
         info.duration_sec = None;
+    }
+    if let (Some(granule), Some(pre_skip)) = (last_granule, opus_pre_skip(&info)) {
+        // Opus positions count 48 kHz samples, pre-skip included; what follows the last is padding
+        info.duration_sec = Some(granule.saturating_sub(pre_skip) as f64 / 48_000.0);
     }
     if info.duration_sec.is_some_and(|d| d > MAX_DURATION_SEC) {
         return Err(AudioError::TooLong);
@@ -83,6 +91,51 @@ fn read_at(src: &mut dyn MediaSource, at: u64) -> Result<Vec<u8>, AudioError> {
         .read_to_end(&mut head)
         .map_err(|_| AudioError::Corrupt)?;
     Ok(head)
+}
+
+fn opus_pre_skip(info: &Info) -> Option<u64> {
+    match info.codec_private.as_deref()? {
+        [
+            b'O',
+            b'p',
+            b'u',
+            b's',
+            b'H',
+            b'e',
+            b'a',
+            b'd',
+            _,
+            _,
+            a,
+            b,
+            ..,
+        ] => Some(u64::from(u16::from_le_bytes([*a, *b]))),
+        _ => None,
+    }
+}
+
+/// The position on the last Ogg page, found in the file's final 64 KiB. Leaves the source at 0.
+fn last_granule(src: &mut dyn MediaSource) -> Result<Option<u64>, AudioError> {
+    // the largest page there can be
+    const TAIL: u64 = 65_307;
+    let len = src.byte_len().unwrap_or(0);
+    let mut tail = Vec::new();
+    src.seek(SeekFrom::Start(len.saturating_sub(TAIL)))
+        .map_err(|_| AudioError::Corrupt)?;
+    src.take(TAIL)
+        .read_to_end(&mut tail)
+        .map_err(|_| AudioError::Corrupt)?;
+    src.seek(SeekFrom::Start(0))
+        .map_err(|_| AudioError::Corrupt)?;
+    let page = (0..tail.len()).rev().find_map(|at| {
+        match tail.get(at..at + 14)? {
+            // capture pattern, version 0, header type, then the position
+            [b'O', b'g', b'g', b'S', 0, _, g @ ..] => <[u8; 8]>::try_from(g).ok(),
+            _ => None,
+        }
+    });
+    // all ones marks a page on which no packet ends
+    Ok(page.map(u64::from_le_bytes).filter(|&g| g != u64::MAX))
 }
 
 /// True when the mp4's `moov` has an `mvex` box. Walks box headers only, and leaves the source at 0.
