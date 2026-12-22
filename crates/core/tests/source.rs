@@ -1,10 +1,10 @@
 // helpers outside `#[test]` functions are not covered by the in-tests allowance
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 mod fixtures;
 
 use audio_forge_core::{AudioError, OggOpus, Source};
-use fixtures::{aac_mp4, flac, mp3_bad, mp3_frame, wav, wav_header};
+use fixtures::{aac_mp4, flac, mp3_bad, mp3_frame, opus_mp4, wav, wav_header};
 use std::io::Cursor;
 use symphonia::core::io::MediaSource;
 
@@ -192,4 +192,15 @@ fn a_decodable_file_has_no_packets_to_hand_out() {
     let mut s = open(wav(8000, 1, 0.1)).unwrap();
     assert_eq!(s.next_packet().err(), Some(AudioError::Unsupported));
     assert_eq!(s.info().codec_private, None);
+}
+
+#[test]
+fn the_opus_setup_of_an_mp4_is_an_opus_head() {
+    let info = audio_forge_core::probe(Box::new(Cursor::new(opus_mp4(3840)))).unwrap();
+    let head = info.codec_private.unwrap();
+    assert!(head.starts_with(b"OpusHead"));
+    assert_eq!((info.channels, head[9]), (2, 2));
+    // little-endian, as an OpusHead is
+    assert_eq!(head[10..12], 3840u16.to_le_bytes());
+    assert_eq!(head[12..16], 48_000u32.to_le_bytes());
 }

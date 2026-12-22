@@ -106,6 +106,16 @@ fn is_real_length(container: &str, p: &CodecParameters, channels: u16, frames: u
     !(container == "wav" && block > 0 && frames >= u64::from(u32::MAX) / block)
 }
 
+/// symphonia hands over an mp4's `dOps` box behind the `OpusHead` magic as it stands, but its
+/// numbers are big-endian where an OpusHead's are little-endian: pre-skip, rate and gain.
+fn dops_to_opus_head(head: &mut [u8]) {
+    for field in [10..12, 12..16, 16..18] {
+        if let Some(bytes) = head.get_mut(field) {
+            bytes.reverse();
+        }
+    }
+}
+
 pub(crate) fn info(container: &str, p: &CodecParameters) -> Info {
     let sample_rate = p.sample_rate.unwrap_or(0);
     let channels = p
@@ -133,11 +143,13 @@ pub(crate) fn info(container: &str, p: &CodecParameters) -> Info {
         channels,
         duration_sec,
         external,
-        codec_private: p
-            .extra_data
-            .as_ref()
-            .filter(|_| external)
-            .map(|d| d.to_vec()),
+        codec_private: p.extra_data.as_ref().filter(|_| external).map(|d| {
+            let mut d = d.to_vec();
+            if matches!(container, "mp4" | "m4a") && p.codec == codecs::CODEC_TYPE_OPUS {
+                dops_to_opus_head(&mut d);
+            }
+            d
+        }),
     }
 }
 

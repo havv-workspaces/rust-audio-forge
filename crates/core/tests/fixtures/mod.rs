@@ -132,6 +132,12 @@ fn aac_mp4_with(asc: [u8; 2], mdhd_duration: u32, extra: &[u8]) -> Vec<u8> {
     ]
     .concat();
     let stsd = full(b"stsd", &[&be(1)[..], &bx(b"mp4a", &entry)].concat());
+    audio_mp4(stsd, mdhd_duration, extra)
+}
+
+/// A file of one audio track described by `stsd`, with no sample data.
+fn audio_mp4(stsd: Vec<u8>, mdhd_duration: u32, extra: &[u8]) -> Vec<u8> {
+    let be = |n: u32| n.to_be_bytes();
     let empty = |n: &[u8; 4]| full(n, &be(0));
     let stsz = full(b"stsz", &[&be(0)[..], &be(0)].concat());
     let stbl = bx(
@@ -244,4 +250,26 @@ pub fn mp3_bad() -> Vec<u8> {
     let mut v = mp3_frame(44_100, 2);
     v.iter_mut().skip(4).take(32).for_each(|b| *b = 0xff);
     v
+}
+
+/// An mp4 with one Opus track and no sample data. The `dOps` box is big-endian, unlike an OpusHead.
+pub fn opus_mp4(pre_skip: u16) -> Vec<u8> {
+    let be = |n: u32| n.to_be_bytes();
+    let dops = [
+        &[0, 2][..],
+        &pre_skip.to_be_bytes(),
+        &be(48_000),
+        &[0, 0, 0],
+    ]
+    .concat();
+    let entry = [
+        &[0, 0, 0, 0, 0, 0, 0, 1][..],
+        &[0; 8],
+        &[0, 2, 0, 16, 0, 0, 0, 0],
+        &be(48_000 << 16),
+        &bx(b"dOps", &dops),
+    ]
+    .concat();
+    let stsd = full(b"stsd", &[&be(1)[..], &bx(b"Opus", &entry)].concat());
+    audio_mp4(stsd, 48_000, &[])
 }
