@@ -3,6 +3,7 @@ mod fixtures;
 use audio_forge_core::{AudioError, Source};
 use fixtures::{aac_mp4, flac, mp3_bad, mp3_frame, wav, wav_header};
 use std::io::Cursor;
+use symphonia::core::io::MediaSource;
 
 fn open(bytes: Vec<u8>) -> Result<Source, AudioError> {
     Source::open(Box::new(Cursor::new(bytes)))
@@ -77,4 +78,71 @@ fn he_aac_is_left_to_the_browser() {
     // AudioSpecificConfig with object type 5 (SBR)
     let file = aac_mp4([0x2b, 0x92], 44_100);
     assert_eq!(open(file).err(), Some(AudioError::Unsupported));
+}
+
+#[test]
+fn a_variable_bitrate_mp3_without_a_tag_is_not_cut_short() {
+    // loud frames first, so a length estimated from the start is far too low
+    let mut loud = vec![0xff, 0xfb, 0xe0, 0x00];
+    loud.resize(144 * 320_000 / 44_100, 0);
+    let file = [loud.repeat(20), mp3_frame(44_100, 2).repeat(200)].concat();
+    assert_eq!(frames(file).unwrap(), 220 * 1152);
+}
+
+#[test]
+fn a_file_with_no_samples_is_no_audio() {
+    assert_eq!(
+        open(wav_header(44_100, 2, 0)).err(),
+        Some(AudioError::NoAudio)
+    );
+}
+
+#[test]
+fn skipped_packets_mark_the_file_as_damaged() {
+    let good = mp3_frame(44_100, 2);
+    for (bad, damaged) in [(0, false), (3, true)] {
+        let mut s = open([good.repeat(4), mp3_bad().repeat(bad), good.repeat(4)].concat()).unwrap();
+        while s.next_pcm().unwrap().is_some() {}
+        assert_eq!(s.damaged(), damaged, "{bad} bad packets");
+    }
+}
+
+/// A file that stops being readable part way, as when it is moved during a conversion.
+struct Failing(Cursor<Vec<u8>>);
+
+impl std::io::Read for Failing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.position() >= 100_000 {
+            return Err(std::io::Error::other("read failed"));
+        }
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Seek for Failing {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+impl MediaSource for Failing {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.0.get_ref().len() as u64)
+    }
+}
+
+#[test]
+fn a_failed_read_is_not_taken_for_the_end() {
+    let file = Failing(Cursor::new(wav(44_100, 2, 2.0)));
+    let mut s = Source::open(Box::new(file)).unwrap();
+    let end = loop {
+        match s.next_pcm() {
+            Ok(Some(_)) => {}
+            other => break other.map(|_| ()),
+        }
+    };
+    assert_eq!(end, Err(AudioError::Corrupt));
 }

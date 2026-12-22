@@ -2,6 +2,7 @@
 //! its samples, decoded a packet at a time.
 
 use crate::{AudioError, MAX_DURATION_SEC, probe};
+use std::io::ErrorKind;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{self, CodecParameters, CodecType, Decoder, DecoderOptions};
 use symphonia::core::errors::Error;
@@ -141,6 +142,7 @@ pub struct Source {
     /// The chunk decoded by `open`, not yet handed out.
     first: Option<Vec<f32>>,
     frames: u64,
+    damaged: bool,
 }
 
 impl Source {
@@ -164,13 +166,22 @@ impl Source {
             info,
             first: None,
             frames: 0,
+            damaged: false,
         };
         source.first = source.decode()?;
+        if source.first.is_none() {
+            return Err(AudioError::NoAudio);
+        }
         Ok(source)
     }
 
     pub fn info(&self) -> &Info {
         &self.info
+    }
+
+    /// True once any packet has been skipped as unreadable.
+    pub fn damaged(&self) -> bool {
+        self.damaged
     }
 
     /// The next interleaved samples, or `None` at the end of the file.
@@ -188,7 +199,7 @@ impl Source {
                 Ok(packet) if packet.track_id() != self.track_id => continue,
                 Ok(packet) => self.decoder.decode(&packet),
                 // the end, or a file cut short: keep what there is
-                Err(Error::IoError(_)) => {
+                Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
                     return if self.frames == 0 && bad > 0 {
                         Err(AudioError::Corrupt)
                     } else {
@@ -197,6 +208,8 @@ impl Source {
                 }
                 // a second stream chained after the first
                 Err(Error::ResetRequired) => return Err(AudioError::Unsupported),
+                // the file could not be read: what was decoded is not the whole of it
+                Err(Error::IoError(_)) => return Err(AudioError::Corrupt),
                 Err(e) => Err(e),
             };
             match decoded {
@@ -228,6 +241,7 @@ impl Source {
                 }
                 Err(_) => {
                     bad += 1;
+                    self.damaged = true;
                     if bad > MAX_BAD_PACKETS {
                         return Err(AudioError::Corrupt);
                     }

@@ -25,13 +25,13 @@ pub(crate) fn open(mut src: Box<dyn MediaSource>) -> Result<Opened, AudioError> 
     let fragmented = matches!(container, "mp4" | "m4a") && is_fragmented(src.as_mut())?;
 
     let stream = MediaSourceStream::new(src, Default::default());
-    let options = FormatOptions {
-        // drop the encoder's padding at both ends
-        enable_gapless: true,
-        ..Default::default()
-    };
     let format = symphonia::default::get_probe()
-        .format(&Hint::new(), stream, &options, &MetadataOptions::default())
+        .format(
+            &Hint::new(),
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| match e {
             Error::Unsupported(_) => AudioError::Unsupported,
             _ => AudioError::Corrupt,
