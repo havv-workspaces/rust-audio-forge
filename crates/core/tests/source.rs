@@ -4,7 +4,7 @@
 mod fixtures;
 
 use audio_forge_core::{AudioError, OggOpus, Source};
-use fixtures::{aac_mp4, flac, mp3_bad, mp3_frame, opus_mp4, wav, wav_header};
+use fixtures::{aac_mp4, flac, mp3_bad, mp3_frame, opus_mp4, shift_ogg_granules, wav, wav_header};
 use std::io::Cursor;
 use symphonia::core::io::MediaSource;
 
@@ -203,4 +203,28 @@ fn the_opus_setup_of_an_mp4_is_an_opus_head() {
     // little-endian, as an OpusHead is
     assert_eq!(head[10..12], 3840u16.to_le_bytes());
     assert_eq!(head[12..16], 48_000u32.to_le_bytes());
+}
+
+#[test]
+fn a_capture_that_starts_mid_stream_has_its_own_length() {
+    let mut file = opus(120, 115_000);
+    let whole = open(file.clone()).unwrap().info().duration_sec.unwrap();
+    // as if the stream had been running for four hours
+    shift_ogg_granules(&mut file, |g| g + 4 * 3600 * 48_000);
+    let length = open(file).unwrap().info().duration_sec.unwrap();
+    assert!((length - whole).abs() < 1e-4, "{length} != {whole}");
+}
+
+#[test]
+fn a_file_that_ends_with_another_stream_has_no_exact_length() {
+    // as `cat long.opus other.ogg`: the last page says nothing about the Opus track
+    let mut other = opus(2, 1000);
+    for at in 0..other.len() - 4 {
+        if other[at..].starts_with(b"OggS") {
+            other[at + 14] ^= 0xff;
+        }
+    }
+    shift_ogg_granules(&mut other, |g| g);
+    let file = [opus(120, 115_000), other].concat();
+    assert_eq!(open(file).unwrap().info().duration_sec, None);
 }

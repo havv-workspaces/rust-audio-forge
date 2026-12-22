@@ -273,3 +273,35 @@ pub fn opus_mp4(pre_skip: u16) -> Vec<u8> {
     let stsd = full(b"stsd", &[&be(1)[..], &bx(b"Opus", &entry)].concat());
     audio_mp4(stsd, 48_000, &[])
 }
+
+#[allow(clippy::indexing_slicing)]
+/// Changes every Ogg page's position with `map` (pages at 0, the headers, stay) and re-signs it.
+pub fn shift_ogg_granules(file: &mut [u8], map: impl Fn(u64) -> u64) {
+    let mut at = 0;
+    while at + 27 <= file.len() {
+        let segments = usize::from(file[at + 26]);
+        let body: usize = file[at + 27..at + 27 + segments]
+            .iter()
+            .map(|&s| usize::from(s))
+            .sum();
+        let page = &mut file[at..at + 27 + segments + body];
+        let granule = u64::from_le_bytes(page[6..14].try_into().unwrap_or_default());
+        if granule > 0 {
+            page[6..14].copy_from_slice(&map(granule).to_le_bytes());
+        }
+        page[22..26].fill(0);
+        let mut c = 0u32;
+        for &b in page.iter() {
+            c ^= u32::from(b) << 24;
+            for _ in 0..8 {
+                c = if c & 0x8000_0000 != 0 {
+                    (c << 1) ^ 0x04c1_1db7
+                } else {
+                    c << 1
+                };
+            }
+        }
+        page[22..26].copy_from_slice(&c.to_le_bytes());
+        at += 27 + segments + body;
+    }
+}

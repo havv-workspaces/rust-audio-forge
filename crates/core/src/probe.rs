@@ -52,9 +52,11 @@ pub(crate) fn open(mut src: Box<dyn MediaSource>) -> Result<Opened, AudioError> 
         // the header holds only what was known when recording started; decoding counts the rest
         info.duration_sec = None;
     }
-    if let (Some(granule), Some(pre_skip)) = (last_granule, opus_pre_skip(&info)) {
-        // Opus positions count 48 kHz samples, pre-skip included; what follows the last is padding
-        info.duration_sec = Some(granule.saturating_sub(pre_skip) as f64 / 48_000.0);
+    if let Some(pre_skip) = opus_pre_skip(&info).filter(|_| container == "ogg") {
+        // Opus positions count 48 kHz samples, pre-skip included, from wherever the stream was
+        // when this file began; what follows the last position is padding
+        let start = track.codec_params.start_ts.saturating_add(pre_skip);
+        info.duration_sec = last_granule.map(|g| g.saturating_sub(start) as f64 / 48_000.0);
     }
     if info.duration_sec.is_some_and(|d| d > MAX_DURATION_SEC) {
         return Err(AudioError::TooLong);
@@ -114,28 +116,52 @@ fn opus_pre_skip(info: &Info) -> Option<u64> {
     }
 }
 
-/// The position on the last Ogg page, found in the file's final 64 KiB. Leaves the source at 0.
+/// The position on the last Ogg page, if that page belongs to the Opus stream: a file that ends
+/// with another stream (chained, or a video beside the audio) does not say where the audio ends.
+/// Leaves the source at 0.
 fn last_granule(src: &mut dyn MediaSource) -> Result<Option<u64>, AudioError> {
     // the largest page there can be
-    const TAIL: u64 = 65_307;
+    const PAGE: u64 = 65_307;
     let len = src.byte_len().unwrap_or(0);
-    let mut tail = Vec::new();
-    src.seek(SeekFrom::Start(len.saturating_sub(TAIL)))
-        .map_err(|_| AudioError::Corrupt)?;
-    src.take(TAIL)
-        .read_to_end(&mut tail)
-        .map_err(|_| AudioError::Corrupt)?;
+    let mut read = |from: u64| -> Result<Vec<u8>, AudioError> {
+        let mut bytes = Vec::new();
+        src.seek(SeekFrom::Start(from))
+            .map_err(|_| AudioError::Corrupt)?;
+        src.take(PAGE)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AudioError::Corrupt)?;
+        Ok(bytes)
+    };
+    let head = read(0)?;
+    let tail = read(len.saturating_sub(PAGE))?;
     src.seek(SeekFrom::Start(0))
         .map_err(|_| AudioError::Corrupt)?;
-    let page = (0..tail.len()).rev().find_map(|at| {
-        match tail.get(at..at + 14)? {
-            // capture pattern, version 0, header type, then the position
-            [b'O', b'g', b'g', b'S', 0, _, g @ ..] => <[u8; 8]>::try_from(g).ok(),
+
+    let opus = head
+        .windows(8)
+        .position(|w| w == b"OpusHead")
+        .and_then(|at| last_page(head.get(..at)?))
+        .map(|(serial, _)| serial);
+    Ok(last_page(&tail)
+        .filter(|&(serial, granule)| Some(serial) == opus && granule != u64::MAX)
+        .map(|(_, granule)| granule))
+}
+
+/// Serial and position of the last page that starts in `bytes`.
+fn last_page(bytes: &[u8]) -> Option<([u8; 4], u64)> {
+    (0..bytes.len())
+        .rev()
+        .find_map(|at| match bytes.get(at..at + 18)? {
+            // capture pattern, version 0, header type, position, serial
+            [b'O', b'g', b'g', b'S', 0, _, rest @ ..] => {
+                let (granule, serial) = rest.split_at_checked(8)?;
+                Some((
+                    serial.try_into().ok()?,
+                    u64::from_le_bytes(granule.try_into().ok()?),
+                ))
+            }
             _ => None,
-        }
-    });
-    // all ones marks a page on which no packet ends
-    Ok(page.map(u64::from_le_bytes).filter(|&g| g != u64::MAX))
+        })
 }
 
 /// True when the mp4's `moov` has an `mvex` box. Walks box headers only, and leaves the source at 0.
