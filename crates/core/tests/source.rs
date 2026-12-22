@@ -228,3 +228,22 @@ fn a_file_that_ends_with_another_stream_has_no_exact_length() {
     let file = [opus(120, 115_000), other].concat();
     assert_eq!(open(file).unwrap().info().duration_sec, None);
 }
+
+#[test]
+fn skipped_frames_of_another_shape_mark_the_file_as_damaged() {
+    let good = mp3_frame(44_100, 2);
+    let odd = mp3_frame(48_000, 2);
+    // one stray frame in the middle, and a tail too short to count as a format change
+    for file in [
+        [good.repeat(4), odd.clone(), good.repeat(4)].concat(),
+        [good.repeat(8), odd.repeat(3)].concat(),
+    ] {
+        let mut s = open(file).unwrap();
+        let mut samples = 0;
+        while let Some(chunk) = s.next_pcm().unwrap() {
+            samples += chunk.len();
+        }
+        assert_eq!(samples, 8 * 1152 * 2);
+        assert!(s.damaged());
+    }
+}

@@ -290,6 +290,7 @@ impl Source {
                 }
                 // the MPEG decoder refuses a frame whose rate or channels differ from the first
                 Err(Error::DecodeError(m)) if m.contains("signal spec") => {
+                    self.damaged = true;
                     changed += 1;
                     if changed >= SPEC_CHANGE_PACKETS {
                         return Err(AudioError::Unsupported);
