@@ -1,0 +1,18 @@
+[package]
+name = "audio-forge-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+audio-forge-stats = { path = "../stats" }
+worker = { version = "0.9", features = ["d1"] }
+futures-util = { version = "0.3", default-features = false }
+
+[lints]
+workspace = true
