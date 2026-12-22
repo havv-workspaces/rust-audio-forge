@@ -1,3 +1,6 @@
+// helpers outside `#[test]` functions are not covered by the in-tests allowance
+#![allow(clippy::unwrap_used)]
+
 mod fixtures;
 
 use audio_forge_core::{AudioError, OggOpus, Source};
