@@ -1,0 +1,377 @@
+name: ci
+
+# Checks on every push to dev and on pull requests; also called by release.yml (workflow_call)
+# so a release runs exactly the same checks and publishes exactly the artifacts built here.
+#
+# Security posture: read-only token, no secrets, no pull_request_target, every third-party
+# action pinned by commit SHA (Dependabot keeps the pins current), tool versions pinned.
+# Nothing here logs in to Cloudflare or deploys: wrangler only runs with --local.
+on:
+  push:
+    branches: [dev]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+# Inside a called workflow `github.event_name` is the caller's event (schedule or
+# workflow_dispatch for a release), so a release run is never cancelled; only newer
+# pushes and pull request updates cancel older runs of the same ref.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+env:
+  # Exact stable toolchain, identical to rust-toolchain.toml. Bumping it is a manual change (both files).
+  RUST_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Every `cargo install` below uses --locked with an exact version.
+  WASM_PACK_VERSION: "0.15.1"
+  # wasm-opt comes from this binaryen release (the one wasm-pack used so far), never from wasm-pack's own
+  # unchecked download; the archive is verified against this hash. Verified against the published .sha256 file and
+  # the GitHub release API digest; bump both lines together.
+  BINARYEN_VERSION: "version_130"
+  BINARYEN_SHA256: "0a18362361ad05465118cd8eeb72edaeec89de6894bc283576ef4e07aa3babcc"
+  WORKER_BUILD_VERSION: "0.9.0"
+  # worker-build downloads wasm-bindgen, wasm-opt and esbuild itself and checks none of them, so the worker job
+  # installs all three and points worker-build at them. The two versions are the ones worker-build 0.9.0 asks for
+  # (bump them with WORKER_BUILD_VERSION). Digests: GitHub release API (binaryen), npm registry integrity (esbuild).
+  WORKER_BINARYEN_VERSION: "version_133"
+  WORKER_BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+  ESBUILD_VERSION: "0.28.2"
+  ESBUILD_SHA512: "4xTZr1FUmSoQW4XIWmit3tzQrUTZM+N3P0XV8xROKYF50XfI7xeO90+1bZvNwxIufQ9hDQVRJH5YhgPVF8A/HQ=="
+  CARGO_DENY_VERSION: "0.22.3"
+  CARGO_FUZZ_VERSION: "0.13.2"
+  WRANGLER_VERSION: "4.171.0"
+  # MP3 encoder (wasm-mp3/): the official wasi-sdk release tarball, verified against the digest the GitHub release
+  # API publishes for it; bump both lines together.
+  WASI_SDK_VERSION: "35.0"
+  WASI_SDK_SHA256: "92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72"
+  # 2.5 MiB of gzip: the Workers free limit is 3 MB after gzip.
+  WORKER_MAX_GZIP_BYTES: "2621440"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+      # everything below would silently re-resolve a stale lockfile
+      - name: Cargo.lock is current
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Version script
+        run: |
+          node --test .github/scripts/version.test.mjs
+          node .github/scripts/version.mjs --check
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo deny check licenses bans sources
+
+  # Security advisories and yanked crates are reported on every run but never fail it: a new advisory
+  # against a dependency must not block unrelated work (it shows as a failed job with a warning).
+  advisories:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version "$CARGO_DENY_VERSION"
+      - run: cargo deny check advisories
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install wasm-pack
+        run: cargo install --locked wasm-pack --version "$WASM_PACK_VERSION"
+      # wasm-pack is told not to download anything (--mode no-install below): wasm-bindgen is the CLI that
+      # matches the wasm-bindgen crate in Cargo.lock (built from the crates.io source), wasm-opt is the pinned
+      # binaryen release checked against its SHA-256.
+      - name: Install pinned wasm-bindgen and wasm-opt
+        run: |
+          set -euo pipefail
+          wbg="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          # the CLI must match the wasm-bindgen crate: refuse to guess when the lockfile holds several
+          [ "$(grep -c '^name = "wasm-bindgen"$' Cargo.lock)" = 1 ] || { echo "Cargo.lock has more than one wasm-bindgen entry" >&2; exit 1; }
+          [[ "$wbg" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read the wasm-bindgen version from Cargo.lock" >&2; exit 1; }
+          cargo install --locked wasm-bindgen-cli --version "$wbg"
+          archive="$RUNNER_TEMP/binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          wasm-bindgen --version
+          "$RUNNER_TEMP/binaryen/bin/wasm-opt" --version
+      - name: Build the browser package
+        run: wasm-pack build crates/wasm --target web --release --mode no-install
+      - name: wasm-pack tests (Node)
+        run: wasm-pack test --node --release --mode no-install crates/wasm
+      - name: Package version matches the workspace version
+        run: node .github/scripts/version.mjs --check --pkg
+      # No third-party JavaScript has run in this job, so the package is final here.
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist
+          cp LICENSE crates/wasm/pkg/LICENSE
+          files="$(cd crates/wasm/pkg && ls -A | grep -v '^\.gitignore$')"
+          # shellcheck disable=SC2086
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C crates/wasm/pkg -cf - $files | gzip -n -9 > "dist/audio-forge-wasm-v${version}.tgz"
+          (cd dist && sha256sum "audio-forge-wasm-v${version}.tgz" > "audio-forge-wasm-v${version}.tgz.sha256" && cat ./*.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-wasm
+          path: |
+            dist/audio-forge-wasm-v*.tgz
+            dist/audio-forge-wasm-v*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  # LAME (LGPL) as its own wasm file (wasm-mp3/): the web app fetches it only for MP3 output (a second release asset).
+  mp3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install pinned wasi-sdk and wasm-opt
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/wasi-sdk.tar.gz"
+          curl -fsSL -o "$sdk" "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION%.*}/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+          echo "${WASI_SDK_SHA256}  ${sdk}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar -xzf "$sdk" -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk" >> "$GITHUB_ENV"
+          archive="$RUNNER_TEMP/binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/binaryen" --strip-components=1
+          echo "$RUNNER_TEMP/binaryen/bin" >> "$GITHUB_PATH"
+          echo "WASM_OPT=$RUNNER_TEMP/binaryen/bin/wasm-opt" >> "$GITHUB_ENV"
+      # build.mjs downloads the LAME source and checks it against its own pinned sha256.
+      - name: Build lame.wasm
+        run: node wasm-mp3/build.mjs
+      - name: MP3 encoder tests
+        run: node --test wasm-mp3/lame.test.mjs
+      # No third-party JavaScript has run in this job, so the package is final here.
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist
+          # LGPL: the package says where the LAME source and the build script are
+          cp wasm-mp3/README.md wasm-mp3/pkg/README.md
+          files="$(cd wasm-mp3/pkg && ls -A | grep -v '^\.gitignore$')"
+          # shellcheck disable=SC2086
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C wasm-mp3/pkg -cf - $files | gzip -n -9 > "dist/audio-forge-mp3-v${version}.tgz"
+          (cd dist && sha256sum "audio-forge-mp3-v${version}.tgz" > "audio-forge-mp3-v${version}.tgz.sha256" && cat ./*.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-mp3
+          path: |
+            dist/audio-forge-mp3-v*.tgz
+            dist/audio-forge-mp3-v*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - run: cargo clippy -p audio-forge-worker --target wasm32-unknown-unknown -- -D warnings
+      - name: Install worker-build
+        run: cargo install --locked worker-build --version "$WORKER_BUILD_VERSION"
+      - name: Install the pinned tools worker-build uses
+        run: |
+          set -euo pipefail
+          wbg="$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' Cargo.lock)"
+          [ "$(grep -c '^name = "wasm-bindgen"$' Cargo.lock)" = 1 ] || { echo "Cargo.lock has more than one wasm-bindgen entry" >&2; exit 1; }
+          [[ "$wbg" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "cannot read the wasm-bindgen version from Cargo.lock" >&2; exit 1; }
+          cargo install --locked wasm-bindgen-cli --version "$wbg"
+          archive="$RUNNER_TEMP/worker-binaryen.tar.gz"
+          curl -fsSL -o "$archive" "https://github.com/WebAssembly/binaryen/releases/download/${WORKER_BINARYEN_VERSION}/binaryen-${WORKER_BINARYEN_VERSION}-x86_64-linux.tar.gz"
+          echo "${WORKER_BINARYEN_SHA256}  ${archive}" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/worker-binaryen"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/worker-binaryen" --strip-components=1
+          esbuild="$RUNNER_TEMP/esbuild.tgz"
+          curl -fsSL -o "$esbuild" "https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-${ESBUILD_VERSION}.tgz"
+          test "$(openssl dgst -sha512 -binary "$esbuild" | base64 -w0)" = "$ESBUILD_SHA512"
+          mkdir -p "$RUNNER_TEMP/esbuild"
+          tar -xzf "$esbuild" -C "$RUNNER_TEMP/esbuild" --strip-components=1
+          # worker-build only warns, and downloads, when a path given here does not exist: check all three
+          bindgen="$(command -v wasm-bindgen)"
+          opt="$RUNNER_TEMP/worker-binaryen/bin/wasm-opt"
+          bundler="$RUNNER_TEMP/esbuild/bin/esbuild"
+          for tool in "$bindgen" "$opt" "$bundler"; do test -x "$tool"; "$tool" --version; done
+          { echo "WASM_BINDGEN_BIN=$bindgen"; echo "WASM_OPT_BIN=$opt"; echo "ESBUILD_BIN=$bundler"; } >> "$GITHUB_ENV"
+      - name: Build the Worker bundle
+        run: worker-build --release crates/worker
+      - name: Bundle size (gzip)
+        run: |
+          set -euo pipefail
+          size="$(find crates/worker/build -type f -print0 | sort -z | xargs -0 cat | gzip -9 | wc -c)"
+          echo "worker bundle: ${size} bytes gzip (limit ${WORKER_MAX_GZIP_BYTES})"
+          test "$size" -le "$WORKER_MAX_GZIP_BYTES"
+      # The release asset is packed and uploaded HERE, before any third-party npm code is
+      # installed or run (the smoke test below installs wrangler and re-runs the build
+      # command, which rewrites crates/worker/build/). Nothing after this step can change it.
+      - name: Pack the release asset
+        run: |
+          set -euo pipefail
+          version="$(node .github/scripts/version.mjs)"
+          mkdir -p dist "$RUNNER_TEMP/stage"
+          cp -r crates/worker/build "$RUNNER_TEMP/stage/build"
+          cp -r migrations "$RUNNER_TEMP/stage/migrations"
+          # worker-build's own `*` ignore file would hide the unpacked bundle from git
+          rm -f "$RUNNER_TEMP/stage/build/.gitignore"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -C "$RUNNER_TEMP/stage" -cf - build migrations | gzip -n -9 > "dist/audio-forge-worker-v${version}.tgz"
+          (cd dist && sha256sum "audio-forge-worker-v${version}.tgz" > "audio-forge-worker-v${version}.tgz.sha256" && cat ./*.sha256)
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-worker
+          path: |
+            dist/audio-forge-worker-v*.tgz
+            dist/audio-forge-worker-v*.tgz.sha256
+          if-no-files-found: error
+          retention-days: 3
+      # Local smoke test only: wrangler runs with --local (workerd + a local D1 file), with no
+      # Cloudflare login, token or account. Pinned wrangler is installed outside the repo. Its
+      # transitive npm dependencies are not locked, which is why this runs after the upload.
+      - name: Install wrangler (pinned, local use only)
+        run: |
+          set -euo pipefail
+          npm install --prefix "$RUNNER_TEMP/wrangler" --no-audit --no-fund "wrangler@${WRANGLER_VERSION}"
+          echo "$RUNNER_TEMP/wrangler/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Local smoke test
+        env:
+          WRANGLER_SEND_METRICS: "false"
+          CI: "true"
+        run: |
+          set -euo pipefail
+          state="$RUNNER_TEMP/wrangler-state"
+          wrangler --version
+          wrangler d1 migrations apply DB --local --persist-to "$state"
+          wrangler dev --local --port 8798 --test-scheduled --persist-to "$state" > "$RUNNER_TEMP/wrangler-dev.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 120); do
+            if curl -s -o /dev/null -X POST --data '[]' http://127.0.0.1:8798/api/events; then break; fi
+            kill -0 "$pid" 2>/dev/null || { cat "$RUNNER_TEMP/wrangler-dev.log"; exit 1; }
+            sleep 2
+          done
+          node scripts/smoke-worker.mjs http://127.0.0.1:8798 --persist-to "$state" \
+            || { cat "$RUNNER_TEMP/wrangler-dev.log"; exit 1; }
+
+  # Coverage-guided fuzzing, 60 s per target. Runs on every push to dev and on PRs, never as
+  # part of a release (the release gate is check + wasm + mp3 + worker). A failure keeps the crash
+  # input as an artifact; there is no retry and no continue-on-error, so it stays visible.
+  fuzz:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (no version tags; toolchain is set by input)
+        with:
+          # Floating nightly on purpose (libFuzzer needs it); the fuzz job is not a release gate.
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          cache-bin: true
+          save-if: true
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+      # Not blocking: the decoders are third-party (symphonia) and panic on some malformed files, which the app
+      # survives by dropping the worker. A finding is a warning here, with its input uploaded; fuzz.yml stays strict.
+      - name: Fuzz decode
+        id: decode
+        continue-on-error: true
+        run: cargo +nightly fuzz run decode -- -max_total_time=60
+      - name: Flag a decode finding
+        if: steps.decode.outcome == 'failure'
+        run: echo "::warning title=Fuzz decode::the decode target failed; see the fuzz-crashes artifact and check whose panic it is."
+      - name: Fuzz stats_parse_events
+        if: ${{ !cancelled() }}
+        run: cargo +nightly fuzz run stats_parse_events -- -max_total_time=60 -max_len=9000
+      - name: Upload crash inputs
+        if: ${{ failure() || steps.decode.outcome == 'failure' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashes
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

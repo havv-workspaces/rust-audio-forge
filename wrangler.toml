@@ -1,0 +1,49 @@
+# LOCAL DEVELOPMENT ONLY: `wrangler dev --local`, `wrangler d1 ... --local`.
+# The production deploy config (assets, routes, the real D1 database id) is owned by the
+# UI repo; never run `wrangler deploy` or any `--remote` command from here.
+#
+# worker-build writes its output to crates/worker/build/ (relative to the crate it builds,
+# not to this file); index.js is the module entry (build/worker/shim.mjs is only a
+# backwards-compatible re-export of it).
+name = "audio-forge"
+main = "crates/worker/build/index.js"
+compatibility_date = "2026-12-01"
+
+[build]
+command = "worker-build --release crates/worker"
+watch_dir = ["crates/worker/src", "crates/stats/src"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "audio-forge"
+# Placeholder: the owner creates the real database (`wrangler d1 create audio-forge`) and
+# puts its id in the deploy config. Local mode does not need a real id.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# One shared bucket (the Worker passes a constant key, never anything from the request): at most 300
+# POSTs per 60 s per Cloudflare location. It slows a flood down but is not a daily cap: it cannot by
+# itself keep a determined sender inside the D1 write budget. Over the limit the Worker answers 429.
+# period must be 10 or 60.
+[[ratelimits]]
+name = "EVENTS_LIMIT"
+namespace_id = "517017"
+simple = { limit = 300, period = 60 }
+
+[triggers]
+# Daily cleanup of rows older than 7 days (CLEANUP_SQL).
+crons = ["27 3 * * *"]
+
+# No Workers Logs, traces or request sampling: the Worker logs nothing by design.
+[observability]
+enabled = false
+
+# Static assets are NOT served by this Worker (it has no assets fallback and answers 404
+# to every path except /api/events). In production the platform serves assets BEFORE the
+# Worker runs. The UI repo's deploy config must set, for example:
+# [assets]
+# directory = "dist"
+# run_worker_first = ["/api/*"]
+# not_found_handling = "single-page-application"   # or as the UI repo decides
+# No `binding` is needed for serving. With this shape ordinary asset requests never
+# invoke the Worker, so they do not count against the 100,000 requests/day budget.

@@ -11,3 +11,7 @@ CLAUDE.md
 .gitnexus/
 .superpowers/
 wasm-mp3/.cache/
+node_modules/
+.wrangler/
+crates/worker/build/
+dist/
