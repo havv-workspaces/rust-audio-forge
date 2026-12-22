@@ -8,7 +8,7 @@ mod probe;
 mod process;
 mod source;
 
-pub use encode::{Bits, Encoder, Ends, wav};
+pub use encode::{Bits, Encoder, Ends, OggOpus, flac, wav};
 pub use error::AudioError;
 pub use meter::{Loudness, Meter, normalise_gain_db};
 pub use probe::probe;

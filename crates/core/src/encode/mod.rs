@@ -1,7 +1,11 @@
 //! Writers that take interleaved samples in chunks and hand back the file in chunks.
 
+mod flac;
+mod ogg_opus;
 mod wav;
 
+pub use flac::flac;
+pub use ogg_opus::OggOpus;
 pub use wav::wav;
 
 use crate::AudioError;
