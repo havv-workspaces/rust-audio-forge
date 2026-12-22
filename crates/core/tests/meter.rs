@@ -63,3 +63,13 @@ fn meter_refuses_bad_shapes() {
         );
     }
 }
+
+#[test]
+fn an_infinite_sample_does_not_make_the_gain_infinite() {
+    let mut pcm = tone(0.1, 3 * 48_000);
+    pcm.push(f32::INFINITY);
+    pcm.push(0.0);
+    let l = measure(&pcm);
+    assert!((l.peak - 0.1).abs() < 0.001, "{}", l.peak);
+    assert!(normalise_gain_db(&l, -14.0).0.is_finite());
+}

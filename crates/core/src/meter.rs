@@ -37,10 +37,15 @@ impl Meter {
     }
 
     pub fn push(&mut self, pcm: &[f32]) -> Result<(), AudioError> {
+        // one infinite sample would otherwise make the loudness and the gain infinite
+        let clean: Vec<f32> = pcm
+            .iter()
+            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .collect();
         self.r128
-            .add_frames_f32(pcm)
+            .add_frames_f32(&clean)
             .map_err(|_| AudioError::EncodeFailed)?;
-        self.peak = pcm.iter().fold(self.peak, |p, s| p.max(s.abs()));
+        self.peak = clean.iter().fold(self.peak, |p, s| p.max(s.abs()));
         self.frames += (pcm.len() / self.channels) as u64;
         Ok(())
     }

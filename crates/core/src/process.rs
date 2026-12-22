@@ -9,6 +9,8 @@ use rubato::{
 
 /// Input frames given to the resampler at once. Fixed, so chunking does not change the output.
 const RESAMPLE_CHUNK: usize = 1024;
+/// Lower source rates are refused for resampling: one chunk would ask for gigabytes of output.
+const MIN_RESAMPLE_RATE: u32 = 1_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessOptions {
@@ -59,6 +61,9 @@ impl Processor {
             && (o.fade_out == 0.0 || o.total_out_frames.is_some());
         if !ok {
             return Err(AudioError::BadOptions);
+        }
+        if out_rate != src_rate && src_rate < MIN_RESAMPLE_RATE {
+            return Err(AudioError::Unsupported);
         }
         // `as` saturates, so an absurdly late time is simply past the end
         let frames = |t: f64, rate: u32| (t * f64::from(rate)).round() as u64;
@@ -113,7 +118,11 @@ impl Processor {
     }
 
     pub fn finish(mut self) -> Result<Vec<f32>, AudioError> {
-        if self.kept == 0 {
+        let none = match &self.resample {
+            Some(r) => r.expected() == 0,
+            None => self.kept == 0,
+        };
+        if none {
             return Err(AudioError::BadOptions);
         }
         let mut out = match self.resample.take() {
@@ -142,34 +151,61 @@ impl Processor {
     }
 }
 
-/// Appends one source frame as `channels` (1 or 2) output samples.
+/// Appends one source frame as `channels` (1 or 2) output samples. Samples that are not finite
+/// become silence, so one bad value cannot spread through the filters.
 fn mix(frame: &[f32], channels: u16, out: &mut Vec<f32>) {
+    let clean = |s: f32| if s.is_finite() { s } else { 0.0 };
     let (left, right) = match *frame {
-        [m] => (m, m),
-        [l, r] => (l, r),
-        // 5.1 and 7.1: the centre goes to both sides, the LFE to neither
-        [fl, fr, fc, _, bl, br, ..] => {
-            let k = std::f32::consts::FRAC_1_SQRT_2;
-            let scale = 1.0 / (1.0 + 2.0 * k);
-            (
-                (fl + k * fc + k * bl) * scale,
-                (fr + k * fc + k * br) * scale,
-            )
-        }
-        // other layouts: every other channel to each side
-        _ => {
-            let side = |from: usize| {
-                let n = frame.iter().skip(from).step_by(2).count().max(1);
-                frame.iter().skip(from).step_by(2).sum::<f32>() / n as f32
-            };
-            (side(0), side(1))
-        }
+        [m] => (clean(m), clean(m)),
+        [l, r] => (clean(l), clean(r)),
+        _ => fold_down(frame, clean),
     };
     if channels == 1 {
         out.push((left + right) / 2.0);
     } else {
         out.extend([left, right]);
     }
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+    Both,
+    Neither,
+}
+
+/// Surround to stereo: the front pair as it is, every other speaker at -3 dB on its side (the
+/// centres on both), the LFE dropped, and the sum scaled so it cannot clip.
+fn fold_down(frame: &[f32], clean: impl Fn(f32) -> f32) -> (f32, f32) {
+    use Side::{Both, Left as L, Neither as Lfe, Right as R};
+    // the order of the WAV channel mask, which is the order the samples arrive in
+    let layout: &[Side] = match frame.len() {
+        3 => &[L, R, Both],
+        4 => &[L, R, L, R],
+        5 => &[L, R, Both, L, R],
+        6 => &[L, R, Both, Lfe, L, R],
+        7 => &[L, R, Both, Lfe, Both, L, R],
+        _ => &[L, R, Both, Lfe, L, R, L, R],
+    };
+    let (mut left, mut right) = (0.0, 0.0);
+    let (mut left_weight, mut right_weight) = (0.0, 0.0);
+    for (i, (&side, &s)) in layout.iter().zip(frame).enumerate() {
+        let k = if i < 2 {
+            1.0
+        } else {
+            std::f32::consts::FRAC_1_SQRT_2
+        };
+        if matches!(side, L | Both) {
+            left += k * clean(s);
+            left_weight += k;
+        }
+        if matches!(side, R | Both) {
+            right += k * clean(s);
+            right_weight += k;
+        }
+    }
+    (left / left_weight, right / right_weight)
 }
 
 struct Resample {
@@ -234,9 +270,14 @@ impl Resample {
         Ok(out)
     }
 
+    /// Output frames that the input so far is worth.
+    fn expected(&self) -> u64 {
+        (self.in_frames as f64 * self.ratio).round() as u64
+    }
+
     /// Pushes silence until every input frame has come out of the filter.
     fn finish(mut self) -> Result<Vec<f32>, AudioError> {
-        let expected = (self.in_frames as f64 * self.ratio).round() as u64;
+        let expected = self.expected();
         let done = self.out_frames;
         let want = expected.saturating_sub(done) as usize * self.channels;
         let silence = vec![0.0; RESAMPLE_CHUNK * self.channels];

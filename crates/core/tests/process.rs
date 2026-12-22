@@ -207,3 +207,60 @@ proptest! {
         prop_assert_eq!(run(44_100, 2, o(), &pcm, chunk), run(44_100, 2, o(), &pcm, 5000));
     }
 }
+
+#[test]
+fn every_surround_channel_reaches_its_own_side() {
+    // (channels, index, left is heard, right is heard), in the order of the WAV channel mask
+    let cases = [
+        (3, 2, true, true),
+        (4, 2, true, false),
+        (4, 3, false, true),
+        (5, 2, true, true),
+        (5, 3, true, false),
+        (5, 4, false, true),
+        (7, 4, true, true),
+        (7, 5, true, false),
+        (8, 6, true, false),
+        (8, 7, false, true),
+    ];
+    for (channels, index, left, right) in cases {
+        let mut frame = vec![0.0; usize::from(channels)];
+        frame[index] = 1.0;
+        let out = run(48_000, channels, ProcessOptions::default(), &frame, 1);
+        assert_eq!(
+            (out[0] > 0.0, out[1] > 0.0),
+            (left, right),
+            "{channels} channels, index {index}"
+        );
+    }
+}
+
+#[test]
+fn resampling_from_an_absurd_rate_is_unsupported() {
+    let o = ProcessOptions {
+        sample_rate: Some(192_000),
+        ..Default::default()
+    };
+    assert_eq!(Processor::new(1, 2, o).err(), Some(AudioError::Unsupported));
+}
+
+#[test]
+fn non_finite_samples_become_silence() {
+    let pcm = [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 0.5];
+    assert_eq!(
+        run(8000, 1, ProcessOptions::default(), &pcm, 2),
+        [0.0, 0.0, 0.0, 0.5]
+    );
+}
+
+#[test]
+fn a_trim_that_resamples_to_nothing_is_bad_options() {
+    let o = ProcessOptions {
+        trim_end: Some(0.00001),
+        sample_rate: Some(8_000),
+        ..Default::default()
+    };
+    let mut p = Processor::new(192_000, 1, o).unwrap();
+    assert!(p.push(&ramp(100)).unwrap().is_empty());
+    assert_eq!(p.finish().err(), Some(AudioError::BadOptions));
+}
