@@ -3,12 +3,16 @@
 
 mod encode;
 mod error;
+mod meter;
 mod probe;
+mod process;
 mod source;
 
 pub use encode::{Bits, Encoder, Ends, wav};
 pub use error::AudioError;
+pub use meter::{Loudness, Meter, normalise_gain_db};
 pub use probe::probe;
+pub use process::{ProcessOptions, Processor};
 pub use source::{Info, Source};
 
 /// Longest audio accepted, in seconds (3 hours).

@@ -7,8 +7,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+ebur128 = "0.1.11"
+rubato = { version = "5.1.1", default-features = false }
 symphonia = { version = "0.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis", "aac", "isomp4", "mkv"] }
 thiserror = "2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest = "1.12.0"
