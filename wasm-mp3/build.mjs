@@ -25,7 +25,8 @@ if (!sdk) fail("set WASI_SDK_PATH to a wasi-sdk 35.0 folder (https://github.com/
 
 function wasmOpt() {
   if (process.env.WASM_OPT) return process.env.WASM_OPT;
-  const root = join(process.env.LOCALAPPDATA ?? "", ".wasm-pack");
+  // never relative to the current folder: what is found there gets run
+  const root = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, ".wasm-pack") : "";
   const found = existsSync(root) ? readdirSync(root).find((d) => d.startsWith("wasm-opt-")) : undefined;
   return found ? join(root, found, "bin", `wasm-opt${exe}`) : fail("set WASM_OPT to the wasm-opt executable");
 }

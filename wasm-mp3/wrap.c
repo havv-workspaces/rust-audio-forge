@@ -5,6 +5,7 @@
 static void quiet(const char *format, va_list ap) { (void)format; (void)ap; }
 
 lame_global_flags *enc_new(int rate, int channels, int kbps) {
+    if (channels != 1 && channels != 2) return NULL;
     lame_global_flags *g = lame_init();
     if (!g) return NULL;
     lame_set_errorf(g, quiet);

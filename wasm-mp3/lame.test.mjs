@@ -1,4 +1,4 @@
-// node --test wasm-mp3 (after `node wasm-mp3/build.mjs`)
+// node --test wasm-mp3/lame.test.mjs (after `node wasm-mp3/build.mjs`)
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -47,4 +47,10 @@ test("encodes at the input rate and gives the tag frame to write over the first 
 
 test("refuses a rate MPEG audio cannot carry", () => {
   assert.equal(open().enc_new(96_000, 2, 128), 0);
+});
+
+test("refuses anything but mono and stereo", () => {
+  const x = open();
+  assert.equal(x.enc_new(48_000, 0, 128), 0);
+  assert.equal(x.enc_new(48_000, 6, 128), 0);
 });
