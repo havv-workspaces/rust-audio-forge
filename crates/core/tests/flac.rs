@@ -1,5 +1,5 @@
 // helpers outside `#[test]` functions are not covered by the in-tests allowance
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use audio_forge_core::{AudioError, Bits, Encoder, Source, flac};
 use md5::{Digest, Md5};
