@@ -93,6 +93,20 @@ pub fn video_only_mp4() -> Vec<u8> {
 /// An mp4 with one AAC track and no sample data. `asc` is the AudioSpecificConfig; the sample
 /// entry's own channel count is ignored by symphonia.
 pub fn aac_mp4(asc: [u8; 2], mdhd_duration: u32) -> Vec<u8> {
+    aac_mp4_with(asc, mdhd_duration, &[])
+}
+
+/// The same as a fragmented file (as `MediaRecorder` writes): `mvex` says the samples follow in fragments.
+pub fn fragmented_aac_mp4(mdhd_duration: u32) -> Vec<u8> {
+    let trex = [1u32, 1, 0, 0, 0].map(u32::to_be_bytes).concat();
+    aac_mp4_with(
+        [0x12, 0x10],
+        mdhd_duration,
+        &bx(b"mvex", &full(b"trex", &trex)),
+    )
+}
+
+fn aac_mp4_with(asc: [u8; 2], mdhd_duration: u32, extra: &[u8]) -> Vec<u8> {
     let be = |n: u32| n.to_be_bytes();
     let dsi = [&[0x05, 2][..], &asc].concat();
     let dcd = [

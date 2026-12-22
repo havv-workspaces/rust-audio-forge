@@ -11,6 +11,7 @@ use symphonia::core::probe::Hint;
 /// Reads the container headers only; no audio is decoded.
 pub fn probe(mut src: Box<dyn MediaSource>) -> Result<Info, AudioError> {
     let container = container(src.as_mut())?;
+    let fragmented = matches!(container, "mp4" | "m4a") && is_fragmented(src.as_mut())?;
 
     let stream = MediaSourceStream::new(src, Default::default());
     let format = symphonia::default::get_probe()
@@ -30,7 +31,11 @@ pub fn probe(mut src: Box<dyn MediaSource>) -> Result<Info, AudioError> {
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
         .ok_or(AudioError::NoAudio)?;
-    let info = source::info(container, &track.codec_params);
+    let mut info = source::info(container, &track.codec_params);
+    if fragmented {
+        // the header holds only what was known when recording started; decoding counts the rest
+        info.duration_sec = None;
+    }
     if info.duration_sec.is_some_and(|d| d > MAX_DURATION_SEC) {
         return Err(AudioError::TooLong);
     }
@@ -62,4 +67,48 @@ fn read_at(src: &mut dyn MediaSource, at: u64) -> Result<Vec<u8>, AudioError> {
         .read_to_end(&mut head)
         .map_err(|_| AudioError::Corrupt)?;
     Ok(head)
+}
+
+/// True when the mp4's `moov` has an `mvex` box. Walks box headers only, and leaves the source at 0.
+fn is_fragmented(src: &mut dyn MediaSource) -> Result<bool, AudioError> {
+    let (mut at, mut end, mut found) = (0u64, u64::MAX, false);
+    // a bound on the number of boxes, for files made of empty ones
+    for _ in 0..1024 {
+        if at >= end {
+            break;
+        }
+        let head = read_at(src, at)?;
+        let [a, b, c, d, n0, n1, n2, n3, ref rest @ ..] = head[..] else {
+            break;
+        };
+        let (size, header) = match u32::from_be_bytes([a, b, c, d]) {
+            1 => match rest {
+                [e, f, g, h, i, j, k, l, ..] => {
+                    (u64::from_be_bytes([*e, *f, *g, *h, *i, *j, *k, *l]), 16)
+                }
+                _ => break,
+            },
+            n => (u64::from(n), 8),
+        };
+        match &[n0, n1, n2, n3] {
+            // step into moov
+            b"moov" if size >= header => {
+                end = at.saturating_add(size);
+                at = at.saturating_add(header);
+                continue;
+            }
+            b"mvex" => {
+                found = true;
+                break;
+            }
+            _ => {}
+        }
+        if size < header {
+            break;
+        }
+        at = at.saturating_add(size);
+    }
+    src.seek(SeekFrom::Start(0))
+        .map_err(|_| AudioError::Corrupt)?;
+    Ok(found)
 }
