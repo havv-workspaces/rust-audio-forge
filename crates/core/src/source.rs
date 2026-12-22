@@ -1,6 +1,17 @@
-//! What a file holds: the container from its first bytes, the audio track from symphonia.
+//! What a file holds (the container from its first bytes, the audio track from symphonia), and
+//! its samples, decoded a packet at a time.
 
-use symphonia::core::codecs::{self, CodecParameters, CodecType};
+use crate::{AudioError, MAX_DURATION_SEC, probe};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{self, CodecParameters, CodecType, Decoder, DecoderOptions};
+use symphonia::core::errors::Error;
+use symphonia::core::formats::FormatReader;
+use symphonia::core::io::MediaSource;
+
+/// This many unreadable packets are skipped; one more in a row and the file is refused.
+const MAX_BAD_PACKETS: u32 = 64;
+/// Packets in a row that disagree about rate or channels before it is a change and not damage.
+const SPEC_CHANGE_PACKETS: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Info {
@@ -118,5 +129,110 @@ pub(crate) fn info(container: &str, p: &CodecParameters) -> Info {
         channels,
         duration_sec,
         external: p.codec == codecs::CODEC_TYPE_OPUS || is_he_aac(p),
+    }
+}
+
+/// The audio of one file, pulled in chunks.
+pub struct Source {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    info: Info,
+    /// The chunk decoded by `open`, not yet handed out.
+    first: Option<Vec<f32>>,
+    frames: u64,
+}
+
+impl Source {
+    /// Reads the headers and the first packet, so `info` holds the rate and channels as decoded.
+    pub fn open(src: Box<dyn MediaSource>) -> Result<Self, AudioError> {
+        let probe::Opened {
+            format,
+            track,
+            info,
+        } = probe::open(src)?;
+        if info.external {
+            return Err(AudioError::Unsupported);
+        }
+        let decoder = symphonia::default::get_codecs()
+            .make(&track.codec_params, &DecoderOptions::default())
+            .map_err(|_| AudioError::Unsupported)?;
+        let mut source = Self {
+            format,
+            decoder,
+            track_id: track.id,
+            info,
+            first: None,
+            frames: 0,
+        };
+        source.first = source.decode()?;
+        Ok(source)
+    }
+
+    pub fn info(&self) -> &Info {
+        &self.info
+    }
+
+    /// The next interleaved samples, or `None` at the end of the file.
+    pub fn next_pcm(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+        match self.first.take() {
+            Some(pcm) => Ok(Some(pcm)),
+            None => self.decode(),
+        }
+    }
+
+    fn decode(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+        let (mut bad, mut changed) = (0u32, 0u32);
+        loop {
+            let decoded = match self.format.next_packet() {
+                Ok(packet) if packet.track_id() != self.track_id => continue,
+                Ok(packet) => self.decoder.decode(&packet),
+                // the end, or a file cut short: keep what there is
+                Err(Error::IoError(_)) => {
+                    return if self.frames == 0 && bad > 0 {
+                        Err(AudioError::Corrupt)
+                    } else {
+                        Ok(None)
+                    };
+                }
+                // a second stream chained after the first
+                Err(Error::ResetRequired) => return Err(AudioError::Unsupported),
+                Err(e) => Err(e),
+            };
+            match decoded {
+                Ok(buf) if buf.frames() == 0 => {}
+                Ok(buf) => {
+                    let spec = *buf.spec();
+                    let channels = u16::try_from(spec.channels.count())
+                        .map_err(|_| AudioError::Unsupported)?;
+                    if self.frames == 0 {
+                        self.info.sample_rate = spec.rate;
+                        self.info.channels = channels;
+                    } else if (spec.rate, channels) != (self.info.sample_rate, self.info.channels) {
+                        return Err(AudioError::Unsupported);
+                    }
+                    self.frames += buf.frames() as u64;
+                    if self.frames as f64 > MAX_DURATION_SEC * f64::from(spec.rate) {
+                        return Err(AudioError::TooLong);
+                    }
+                    let mut pcm = SampleBuffer::<f32>::new(buf.capacity() as u64, spec);
+                    pcm.copy_interleaved_ref(buf);
+                    return Ok(Some(pcm.samples().to_vec()));
+                }
+                // the MPEG decoder refuses a frame whose rate or channels differ from the first
+                Err(Error::DecodeError(m)) if m.contains("signal spec") => {
+                    changed += 1;
+                    if changed >= SPEC_CHANGE_PACKETS {
+                        return Err(AudioError::Unsupported);
+                    }
+                }
+                Err(_) => {
+                    bad += 1;
+                    if bad > MAX_BAD_PACKETS {
+                        return Err(AudioError::Corrupt);
+                    }
+                }
+            }
+        }
     }
 }

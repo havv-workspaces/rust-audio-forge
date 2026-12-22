@@ -6,7 +6,7 @@ pub fn wav_header(rate: u32, channels: u16, data_len: u32) -> Vec<u8> {
     let block = channels * 2;
     let mut v = Vec::new();
     v.extend_from_slice(b"RIFF");
-    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(&data_len.saturating_add(36).to_le_bytes());
     v.extend_from_slice(b"WAVEfmt ");
     v.extend_from_slice(&16u32.to_le_bytes());
     v.extend_from_slice(&1u16.to_le_bytes());
@@ -224,4 +224,24 @@ pub fn flac() -> Vec<u8> {
     let sum = crc(&frame, 0x8005, 16);
     frame.extend_from_slice(&sum.to_be_bytes());
     [v, frame].concat()
+}
+
+/// One silent MPEG-1 layer III frame at 128 kbit/s (all-zero side info and main data).
+pub fn mp3_frame(rate: u32, channels: u16) -> Vec<u8> {
+    let index = match rate {
+        44_100 => 0,
+        48_000 => 1,
+        _ => 2,
+    };
+    let mode = if channels == 1 { 0xc0 } else { 0x00 };
+    let mut v = vec![0xff, 0xfb, 0x90 | (index << 2), mode];
+    v.resize((144 * 128_000 / rate) as usize, 0);
+    v
+}
+
+/// A 44.1 kHz stereo frame with a valid header and side info the decoder refuses.
+pub fn mp3_bad() -> Vec<u8> {
+    let mut v = mp3_frame(44_100, 2);
+    v.iter_mut().skip(4).take(32).for_each(|b| *b = 0xff);
+    v
 }

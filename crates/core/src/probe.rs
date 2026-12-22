@@ -3,24 +3,35 @@ use crate::{AudioError, MAX_DURATION_SEC};
 use std::io::{Read, SeekFrom};
 use symphonia::core::codecs::CODEC_TYPE_NULL;
 use symphonia::core::errors::Error;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader, Track};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+/// The demuxer for a file, and what is known about its audio track.
+pub(crate) struct Opened {
+    pub format: Box<dyn FormatReader>,
+    pub track: Track,
+    pub info: Info,
+}
+
 /// Reads the container headers only; no audio is decoded.
-pub fn probe(mut src: Box<dyn MediaSource>) -> Result<Info, AudioError> {
+pub fn probe(src: Box<dyn MediaSource>) -> Result<Info, AudioError> {
+    open(src).map(|o| o.info)
+}
+
+pub(crate) fn open(mut src: Box<dyn MediaSource>) -> Result<Opened, AudioError> {
     let container = container(src.as_mut())?;
     let fragmented = matches!(container, "mp4" | "m4a") && is_fragmented(src.as_mut())?;
 
     let stream = MediaSourceStream::new(src, Default::default());
+    let options = FormatOptions {
+        // drop the encoder's padding at both ends
+        enable_gapless: true,
+        ..Default::default()
+    };
     let format = symphonia::default::get_probe()
-        .format(
-            &Hint::new(),
-            stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
+        .format(&Hint::new(), stream, &options, &MetadataOptions::default())
         .map_err(|e| match e {
             Error::Unsupported(_) => AudioError::Unsupported,
             _ => AudioError::Corrupt,
@@ -30,7 +41,8 @@ pub fn probe(mut src: Box<dyn MediaSource>) -> Result<Info, AudioError> {
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.sample_rate.is_some())
-        .ok_or(AudioError::NoAudio)?;
+        .ok_or(AudioError::NoAudio)?
+        .clone();
     let mut info = source::info(container, &track.codec_params);
     if fragmented {
         // the header holds only what was known when recording started; decoding counts the rest
@@ -39,7 +51,11 @@ pub fn probe(mut src: Box<dyn MediaSource>) -> Result<Info, AudioError> {
     if info.duration_sec.is_some_and(|d| d > MAX_DURATION_SEC) {
         return Err(AudioError::TooLong);
     }
-    Ok(info)
+    Ok(Opened {
+        format,
+        track,
+        info,
+    })
 }
 
 /// The container by its magic bytes, looking past a leading ID3v2 tag (FLAC and AAC carry one too).
