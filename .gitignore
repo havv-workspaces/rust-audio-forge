@@ -1,0 +1,12 @@
+target/
+pkg/
+.env
+.env.*
+!.env.example
+docs/handoff/
+docs/superpowers/
+AGENTS.md
+CLAUDE.md
+.claude/
+.gitnexus/
+.superpowers/
