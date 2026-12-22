@@ -89,3 +89,125 @@ pub fn video_only_mp4() -> Vec<u8> {
     ]
     .concat()
 }
+
+/// An mp4 with one AAC track and no sample data. `asc` is the AudioSpecificConfig; the sample
+/// entry's own channel count is ignored by symphonia.
+pub fn aac_mp4(asc: [u8; 2], mdhd_duration: u32) -> Vec<u8> {
+    let be = |n: u32| n.to_be_bytes();
+    let dsi = [&[0x05, 2][..], &asc].concat();
+    let dcd = [
+        &[0x04, 13 + dsi.len() as u8, 0x40, 0x15][..],
+        &[0; 11],
+        &dsi,
+    ]
+    .concat();
+    let es = [
+        &[0x03, 3 + dcd.len() as u8 + 3, 0, 0, 0][..],
+        &dcd,
+        &[0x06, 1, 2],
+    ]
+    .concat();
+    let esds = full(b"esds", &es);
+    // reserved(6) data_ref(2) version/rev/vendor(8) channels(2) size(2) compid/packet(4) rate(4)
+    let entry = [
+        &[0, 0, 0, 0, 0, 0, 0, 1][..],
+        &[0; 8],
+        &[0, 2, 0, 16, 0, 0, 0, 0],
+        &be(44_100 << 16),
+        &esds,
+    ]
+    .concat();
+    let stsd = full(b"stsd", &[&be(1)[..], &bx(b"mp4a", &entry)].concat());
+    let empty = |n: &[u8; 4]| full(n, &be(0));
+    let stsz = full(b"stsz", &[&be(0)[..], &be(0)].concat());
+    let stbl = bx(
+        b"stbl",
+        &[stsd, empty(b"stts"), empty(b"stsc"), stsz, empty(b"stco")].concat(),
+    );
+    let mvhd = full(
+        b"mvhd",
+        &[
+            &be(0)[..],
+            &be(0),
+            &be(44_100),
+            &be(mdhd_duration),
+            &[0; 80],
+        ]
+        .concat(),
+    );
+    let tkhd = full(
+        b"tkhd",
+        &[
+            &be(0)[..],
+            &be(0),
+            &be(1),
+            &be(0),
+            &be(mdhd_duration),
+            &[0; 60],
+        ]
+        .concat(),
+    );
+    let mdhd = full(
+        b"mdhd",
+        &[
+            &be(0)[..],
+            &be(0),
+            &be(44_100),
+            &be(mdhd_duration),
+            &[0x55, 0xc4, 0, 0],
+        ]
+        .concat(),
+    );
+    let hdlr = full(b"hdlr", &[&be(0)[..], b"soun", &[0; 12], b"a\0"].concat());
+    let minf = bx(b"minf", &[full(b"smhd", &[0; 4]), stbl].concat());
+    let mdia = bx(b"mdia", &[mdhd, hdlr, minf].concat());
+    let trak = bx(b"trak", &[tkhd, mdia].concat());
+    let moov = bx(b"moov", &[mvhd, trak].concat());
+    [
+        bx(b"ftyp", b"M4A \0\0\x02\0isommp41"),
+        moov,
+        bx(b"mdat", &[0; 8]),
+    ]
+    .concat()
+}
+
+/// An ID3v2.4 tag of `len` bytes of padding.
+pub fn id3(len: u8) -> Vec<u8> {
+    [
+        &b"ID3\x04\0\0\0\0\0"[..],
+        &[len],
+        &vec![0; usize::from(len)],
+    ]
+    .concat()
+}
+
+/// MSB-first CRC with a zero start, as FLAC uses for frame headers (8 bit) and frames (16 bit).
+fn crc(data: &[u8], poly: u16, width: u32) -> u16 {
+    let mut c: u16 = 0;
+    for &b in data {
+        c ^= u16::from(b) << (width - 8);
+        for _ in 0..8 {
+            let top = c & (1 << (width - 1)) != 0;
+            c <<= 1;
+            if top {
+                c ^= poly;
+            }
+        }
+    }
+    if width == 8 { c & 0xff } else { c }
+}
+
+/// STREAMINFO (1 s of 44.1 kHz stereo 16-bit declared) and one silent 4096-sample frame.
+pub fn flac() -> Vec<u8> {
+    let mut v = b"fLaC\x80\0\0\x22\x10\0\x10\0\0\0\0\0\0\0".to_vec();
+    // sample rate (20 bits), channels-1 (3), bits-1 (5), total samples (36)
+    let packed: u64 = (44_100u64 << 44) | (1 << 41) | (15 << 36) | 44_100;
+    v.extend_from_slice(&packed.to_be_bytes());
+    v.extend_from_slice(&[0; 16]); // MD5 of the samples: not set
+    let mut frame = vec![0xff, 0xf8, 0xc9, 0x18, 0x00];
+    frame.push(crc(&frame, 0x07, 8) as u8);
+    frame.extend_from_slice(&[0; 6]); // two constant subframes, value 0
+    let sum = crc(&frame, 0x8005, 16);
+    frame.extend_from_slice(&sum.to_be_bytes());
+    [v, frame].concat()
+}

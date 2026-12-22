@@ -31,8 +31,6 @@ pub(crate) fn sniff(head: &[u8]) -> Option<&'static str> {
         } else {
             "mkv"
         })
-    } else if at(0, b"ID3") {
-        Some("mp3")
     } else {
         match head {
             // MPEG frame sync; layer bits 00 are ADTS (AAC), anything else MPEG audio.
@@ -67,11 +65,45 @@ fn is_he_aac(p: &CodecParameters) -> bool {
             .is_some_and(|b| matches!(b >> 3, 5 | 29))
 }
 
+/// symphonia's isomp4 reader leaves the channel count of AAC and Opus to the codec's setup data.
+fn channels_from_extra_data(p: &CodecParameters) -> Option<usize> {
+    let data = p.extra_data.as_deref()?;
+    let n = match p.codec {
+        // AudioSpecificConfig: 5 bits object type, 4 bits rate index, 4 bits channel configuration
+        codecs::CODEC_TYPE_AAC => match (data.get(1)? >> 3) & 0x0f {
+            7 => 8,
+            c => c,
+        },
+        // OpusHead
+        codecs::CODEC_TYPE_OPUS => *data.get(9)?,
+        _ => return None,
+    };
+    (n > 0).then_some(usize::from(n))
+}
+
+/// False for the "not known" markers: fragmented mp4 writes 0 or all ones, and a WAV written to
+/// a pipe declares a data chunk of `u32::MAX` bytes.
+fn is_real_length(container: &str, p: &CodecParameters, channels: u16, frames: u64) -> bool {
+    if frames == 0 || frames == u64::from(u32::MAX) || frames == u64::MAX {
+        return false;
+    }
+    let bytes = p.bits_per_coded_sample.or(p.bits_per_sample).unwrap_or(0) / 8;
+    let block = u64::from(channels) * u64::from(bytes);
+    !(container == "wav" && block > 0 && frames >= u64::from(u32::MAX) / block)
+}
+
 pub(crate) fn info(container: &str, p: &CodecParameters) -> Info {
     let sample_rate = p.sample_rate.unwrap_or(0);
+    let channels = p
+        .channels
+        .map(|c| c.count())
+        .or_else(|| p.channel_layout.map(|l| l.into_channels().count()))
+        .or_else(|| channels_from_extra_data(p))
+        .and_then(|c| u16::try_from(c).ok())
+        .unwrap_or(0);
     let duration_sec = p
         .n_frames
-        .filter(|_| sample_rate > 0)
+        .filter(|&n| sample_rate > 0 && is_real_length(container, p, channels, n))
         .map(|n| match p.time_base {
             Some(tb) => {
                 let t = tb.calc_time(n);
@@ -79,15 +111,11 @@ pub(crate) fn info(container: &str, p: &CodecParameters) -> Info {
             }
             None => n as f64 / f64::from(sample_rate),
         });
-    let channels = p
-        .channels
-        .map(|c| c.count())
-        .or_else(|| p.channel_layout.map(|l| l.into_channels().count()));
     Info {
         container: container.to_owned(),
         codec: codec_name(p.codec).to_owned(),
         sample_rate,
-        channels: channels.and_then(|c| u16::try_from(c).ok()).unwrap_or(0),
+        channels,
         duration_sec,
         external: p.codec == codecs::CODEC_TYPE_OPUS || is_he_aac(p),
     }

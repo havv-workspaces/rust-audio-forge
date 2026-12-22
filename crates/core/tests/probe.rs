@@ -1,7 +1,7 @@
 mod fixtures;
 
 use audio_forge_core::{AudioError, Info, probe};
-use fixtures::{video_only_mp4, wav, wav_header};
+use fixtures::{aac_mp4, flac, id3, video_only_mp4, wav, wav_header};
 use std::io::Cursor;
 
 fn run(bytes: Vec<u8>) -> Result<Info, AudioError> {
@@ -79,4 +79,45 @@ fn error_codes_match_the_web_app() {
             "encode_failed"
         ]
     );
+}
+
+#[test]
+fn aac_in_mp4_reports_its_channels() {
+    // AudioSpecificConfig: AAC-LC, 44.1 kHz, stereo
+    let i = run(aac_mp4([0x12, 0x10], 44_100)).unwrap();
+    assert_eq!((i.container.as_str(), i.codec.as_str()), ("m4a", "aac"));
+    assert_eq!((i.channels, i.duration_sec), (2, Some(1.0)));
+}
+
+#[test]
+fn unknown_mp4_duration_is_none() {
+    // fragmented mp4 writes 0; "unknown" is all ones
+    for d in [0, u32::MAX] {
+        assert_eq!(
+            run(aac_mp4([0x12, 0x10], d)).unwrap().duration_sec,
+            None,
+            "{d}"
+        );
+    }
+}
+
+#[test]
+fn wav_written_to_a_pipe_has_unknown_duration() {
+    let mut v = wav_header(44_100, 2, u32::MAX - 36);
+    v[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    v.extend_from_slice(&[0; 4096]);
+    assert_eq!(run(v).unwrap().duration_sec, None);
+}
+
+#[test]
+fn unsupported_wav_codec_is_unsupported_not_corrupt() {
+    let mut v = wav(44_100, 1, 0.1);
+    v[20..22].copy_from_slice(&0x0055u16.to_le_bytes()); // MP3 inside WAV
+    assert_eq!(run(v).unwrap_err(), AudioError::Unsupported);
+}
+
+#[test]
+fn id3_tag_does_not_hide_the_container() {
+    let i = run([id3(100), flac()].concat()).unwrap();
+    assert_eq!((i.container.as_str(), i.codec.as_str()), ("flac", "flac"));
 }
