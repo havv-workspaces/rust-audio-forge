@@ -355,13 +355,20 @@ jobs:
           save-if: true
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz --version "$CARGO_FUZZ_VERSION"
+      # Not blocking: the decoders are third-party (symphonia) and panic on some malformed files, which the app
+      # survives by dropping the worker. A finding is a warning here, with its input uploaded; fuzz.yml stays strict.
       - name: Fuzz decode
+        id: decode
+        continue-on-error: true
         run: cargo +nightly fuzz run decode -- -max_total_time=60
+      - name: Flag a decode finding
+        if: steps.decode.outcome == 'failure'
+        run: echo "::warning title=Fuzz decode::the decode target failed; see the fuzz-crashes artifact and check whose panic it is."
       - name: Fuzz stats_parse_events
         if: ${{ !cancelled() }}
         run: cargo +nightly fuzz run stats_parse_events -- -max_total_time=60 -max_len=9000
       - name: Upload crash inputs
-        if: failure()
+        if: ${{ failure() || steps.decode.outcome == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-crashes
