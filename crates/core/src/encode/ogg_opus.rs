@@ -6,6 +6,8 @@ use ogg::writing::{PacketWriteEndInfo, PacketWriter};
 /// Any value will do: the file holds a single logical stream.
 const SERIAL: u32 = 0x6166_6f72;
 const VENDOR: &[u8] = b"audio-forge";
+/// Audio on one page: about a second, so seeking and early playback work.
+const PAGE_SAMPLES: u64 = 48_000;
 
 pub struct OggOpus {
     writer: PacketWriter<'static, Vec<u8>>,
@@ -13,7 +15,10 @@ pub struct OggOpus {
     pre_skip: u16,
     input_rate: u32,
     started: bool,
-    granule: u64,
+    /// Samples decodable from the packets so far, pre-skip included.
+    decoded: u64,
+    /// `decoded` at the last page boundary.
+    page_start: u64,
     /// The newest packet, held back until it is known whether it is the last one.
     held: Option<(Vec<u8>, u64)>,
 }
@@ -26,24 +31,33 @@ impl OggOpus {
             pre_skip,
             input_rate,
             started: false,
-            granule: u64::from(pre_skip),
+            decoded: 0,
+            page_start: 0,
             held: None,
         }
     }
 
-    /// `frames_48k` is how much of the audio this packet carries. The last page's position is
-    /// `pre_skip` plus their sum, so a decoder drops whatever the packets hold beyond that.
+    /// `frames_48k` is what the packet decodes to.
     pub fn push(&mut self, packet: &[u8], frames_48k: u32) -> Result<Vec<u8>, AudioError> {
         self.start()?;
-        self.granule += u64::from(frames_48k);
-        if let Some((previous, granule)) = self.held.replace((packet.to_vec(), self.granule)) {
-            self.write(previous, PacketWriteEndInfo::NormalPacket, granule)?;
+        self.decoded += u64::from(frames_48k);
+        if let Some((previous, granule)) = self.held.replace((packet.to_vec(), self.decoded)) {
+            let end = if granule - self.page_start >= PAGE_SAMPLES {
+                self.page_start = granule;
+                PacketWriteEndInfo::EndPage
+            } else {
+                PacketWriteEndInfo::NormalPacket
+            };
+            self.write(previous, end, granule)?;
         }
         Ok(std::mem::take(self.writer.inner_mut()))
     }
 
-    pub fn finish(mut self) -> Result<Vec<u8>, AudioError> {
-        let (last, granule) = self.held.take().ok_or(AudioError::EncodeFailed)?;
+    /// `input_frames_48k` is the length of the audio that was encoded. The last page says so, and
+    /// a decoder drops whatever the packets hold beyond it.
+    pub fn finish(mut self, input_frames_48k: u64) -> Result<Vec<u8>, AudioError> {
+        let (last, decoded) = self.held.take().ok_or(AudioError::EncodeFailed)?;
+        let granule = decoded.min(input_frames_48k.saturating_add(u64::from(self.pre_skip)));
         self.write(last, PacketWriteEndInfo::EndStream, granule)?;
         Ok(self.writer.into_inner())
     }

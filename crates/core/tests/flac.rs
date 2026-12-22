@@ -1,7 +1,10 @@
 // helpers outside `#[test]` functions are not covered by the in-tests allowance
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+mod fixtures;
+
 use audio_forge_core::{AudioError, Bits, Encoder, Source, flac};
+use fixtures::crc;
 use md5::{Digest, Md5};
 use std::io::Cursor;
 
@@ -73,7 +76,7 @@ fn flac_clamps_and_refuses_bad_parameters() {
         (0, 1, Bits::I16),
         (48_000, 3, Bits::I16),
         (48_000, 1, Bits::F32),
-        // the largest rate a STREAMINFO block can declare for flacenc
+        // past the highest rate FLAC players are expected to take
         (192_001, 1, Bits::I16),
     ] {
         assert_eq!(
@@ -81,4 +84,30 @@ fn flac_clamps_and_refuses_bad_parameters() {
             Some(AudioError::BadOptions)
         );
     }
+}
+
+#[test]
+fn hi_res_rates_above_96_khz_are_kept() {
+    let ints = samples(24, 5000 * 2);
+    let pcm: Vec<f32> = ints.iter().map(|&v| v as f32 / 8_388_608.0).collect();
+    // the two rates with a frame header code, and one without
+    for (rate, code) in [(176_400, 0b0010), (192_000, 0b0011), (128_000, 0b0000)] {
+        let file = encode(flac(rate, 2, Bits::I24).unwrap(), &pcm);
+        let packed = u64::from_be_bytes(file[18..26].try_into().unwrap());
+        assert_eq!(packed >> 44, u64::from(rate));
+        assert_eq!(file[42 + 2] & 0x0f, code, "{rate}");
+        let s = Source::open(Box::new(Cursor::new(file.clone()))).unwrap();
+        assert_eq!(s.info().sample_rate, rate);
+        assert_eq!(decode(file), pcm, "{rate}");
+
+        // one frame: its trailing CRC-16 must cover the rewritten header
+        let one = encode(flac(rate, 2, Bits::I24).unwrap(), &pcm[..2000]);
+        assert_eq!(crc(&one[42..], 0x8005, 16), 0, "{rate}");
+    }
+}
+
+#[test]
+fn a_flac_without_samples_is_encode_failed() {
+    let e = flac(48_000, 1, Bits::I16).unwrap();
+    assert_eq!(e.finish().err(), Some(AudioError::EncodeFailed));
 }

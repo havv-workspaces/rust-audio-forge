@@ -196,7 +196,7 @@ pub fn id3(len: u8) -> Vec<u8> {
 }
 
 /// MSB-first CRC with a zero start, as FLAC uses for frame headers (8 bit) and frames (16 bit).
-fn crc(data: &[u8], poly: u16, width: u32) -> u16 {
+pub fn crc(data: &[u8], poly: u16, width: u32) -> u16 {
     let mut c: u16 = 0;
     for &b in data {
         c ^= u16::from(b) << (width - 8);
