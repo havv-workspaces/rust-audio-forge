@@ -9,7 +9,7 @@ tab: decoding, resampling, loudness, WAV, FLAC and Ogg Opus writing.
 
 | File | Bytes | gzip -9 |
 |---|---|---|
-| `audio_forge_wasm_bg.wasm` | 1,301,887 | 574,298 |
+| `audio_forge_wasm_bg.wasm` | 1,302,473 | 574,602 |
 
 ```sh
 wasm-pack build crates/wasm --target web --release
