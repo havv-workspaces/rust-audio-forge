@@ -14,7 +14,7 @@ audio-forge-core = { path = "../core" }
 js-sys = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde-wasm-bindgen = "0.6"
-symphonia = { version = "0.5", default-features = false }
+symphonia = { version = "0.6", default-features = false }
 wasm-bindgen = "0.2.130"
 
 [dev-dependencies]
