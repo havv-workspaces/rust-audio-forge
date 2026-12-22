@@ -10,7 +10,15 @@ cargo-fuzz = true
 
 [dependencies]
 audio-forge-core = { path = "../crates/core" }
+audio-forge-stats = { path = "../crates/stats" }
 libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "stats_parse_events"
+path = "fuzz_targets/stats_parse_events.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "decode"
