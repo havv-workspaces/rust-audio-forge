@@ -176,7 +176,7 @@ fn aac_mp4_with(asc: [u8; 2], mdhd_duration: u32, extra: &[u8]) -> Vec<u8> {
     let minf = bx(b"minf", &[full(b"smhd", &[0; 4]), stbl].concat());
     let mdia = bx(b"mdia", &[mdhd, hdlr, minf].concat());
     let trak = bx(b"trak", &[tkhd, mdia].concat());
-    let moov = bx(b"moov", &[mvhd, trak].concat());
+    let moov = bx(b"moov", &[&mvhd[..], &trak, extra].concat());
     [
         bx(b"ftyp", b"M4A \0\0\x02\0isommp41"),
         moov,

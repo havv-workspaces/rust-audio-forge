@@ -1,7 +1,7 @@
 mod fixtures;
 
 use audio_forge_core::{AudioError, Info, probe};
-use fixtures::{aac_mp4, flac, id3, video_only_mp4, wav, wav_header};
+use fixtures::{aac_mp4, flac, fragmented_aac_mp4, id3, video_only_mp4, wav, wav_header};
 use std::io::Cursor;
 
 fn run(bytes: Vec<u8>) -> Result<Info, AudioError> {
@@ -120,4 +120,11 @@ fn unsupported_wav_codec_is_unsupported_not_corrupt() {
 fn id3_tag_does_not_hide_the_container() {
     let i = run([id3(100), flac()].concat()).unwrap();
     assert_eq!((i.container.as_str(), i.codec.as_str()), ("flac", "flac"));
+}
+
+#[test]
+fn fragmented_mp4_duration_is_unknown() {
+    // the header's duration covers only what was known when it was written
+    let i = run(fragmented_aac_mp4(1402)).unwrap();
+    assert_eq!((i.codec.as_str(), i.duration_sec), ("aac", None));
 }
